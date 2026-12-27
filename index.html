@@ -13,29 +13,96 @@
   p{margin:8px}
   button{font:inherit;padding:12px 28px;margin:6px;border:2px solid var(--accent);border-radius:8px;background:var(--accent);color:var(--bg)}
   button.quiet{background:none;color:var(--fg)}
+  input{font:inherit;box-sizing:border-box;width:100%;max-width:360px;padding:10px;margin:4px;border:1px solid var(--accent);border-radius:8px;background:var(--bg);color:var(--fg)}
+  li{display:flex;gap:10px;align-items:center;max-width:360px;margin:6px auto;text-align:left}
+  li img{width:44px;height:44px;border-radius:50%;object-fit:cover}
+  li b{margin-left:auto;font-size:1.4rem}
+  ol{padding:0}
 </style>
 </head>
 <body>
+<input id="name" placeholder="Name" maxlength="40">
+<input id="emp" placeholder="Employee ID" maxlength="20">
+<input id="code" placeholder="Event code">
 <video id="cam" playsinline muted></video>
 <div id="count">0</div>
 <p id="rate">blinks</p>
 <p id="status">Tap Start and allow the camera.</p>
-<button id="start">Start</button>
-<button id="reset" class="quiet">Reset</button>
+<button id="start">Start 60-second round</button>
+<h2>Today’s ranking</h2>
+<ol id="board"></ol>
 
 <script type="module">
 const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 const MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
 const CLOSED = 0.5, OPEN = 0.3;   // lower CLOSED to 0.4 if blinks are missed
+const API = "https://script.google.com/a/macros/flipkart.com/s/AKfycbzc1YFPizMATnB3lP8hXV0GtAbCpSjLgFrmy4CNi-tpmAPFtdkmUAJzsf5doxa9oyQi/exec";
+const ROUND_MS = 60000;
+let round = "", photo = "", end = 0, running = false, sending = false, timer;
 const $ = id => document.getElementById(id);
-let detector, blinks = 0, closed = false, seen = 0, last = 0;
+let detector, blinks = 0, closed = false;
 
-function show(){
-  $("count").textContent = blinks;
-  $("rate").textContent = seen > 10000 ? (blinks * 60000 / seen).toFixed(1) + " blinks per minute" : "blinks";
+async function sync(){
+  if (sending) return;
+  sending = true;
+  try {
+    const res = await fetch(API, {method:"POST", body: JSON.stringify({
+      code:$("code").value.trim(), round, blinks, photo,
+      emp:$("emp").value.trim(), name:$("name").value.trim()})});
+    const data = await res.json();
+    if (data.error) $("rate").textContent = data.error;
+    else draw(data.top);
+  } catch (e) {
+    $("rate").textContent = "Ranking not updating. Check internet and web app URL.";
+  }
+  sending = false;
+}
+
+function draw(top){
+  $("board").replaceChildren(...top.map((p, i) => {
+    const li = document.createElement("li"), img = new Image();
+    const text = document.createElement("span"), score = document.createElement("b");
+    if (p.photo.startsWith("data:image/")) img.src = p.photo;
+    text.textContent = `${i + 1}. ${p.name} (${p.emp}) ${p.time}`;
+    score.textContent = p.blinks;
+    li.append(img, text, score);
+    return li;
+  }));
+}
+
+function snap(video){
+  const c = document.createElement("canvas");
+  c.width = 120; c.height = Math.round(120 * video.videoHeight / video.videoWidth);
+  c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.6);
+}
+
+async function finish(){
+  running = false;
+  $("status").textContent = "Round over. Your score: " + blinks;
+  $("start").disabled = false;
+  clearInterval(timer);
+  while (sending) await new Promise(r => setTimeout(r, 300));
+  await sync();
+  timer = setInterval(sync, 5000);   // keep the ranking live
+}
+
+function begin(){
+  blinks = 0; closed = false; running = true;
+  round = Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+  photo = snap($("cam"));
+  end = performance.now() + ROUND_MS;
+  $("count").textContent = 0;
+  $("rate").textContent = "blinks";
+  clearInterval(timer);
+  sync();
+  timer = setInterval(sync, 3000);
+  loop();
 }
 
 function loop(){
+  if (!running) return;
+  if (performance.now() >= end) return finish();
   const video = $("cam"), now = performance.now();
   const faces = detector.detectForVideo(video, now).faceBlendshapes;
   if (faces && faces.length){
@@ -44,19 +111,22 @@ function loop(){
     const score = (s.eyeBlinkLeft + s.eyeBlinkRight) / 2;
     if (!closed && score > CLOSED) closed = true;
     else if (closed && score < OPEN){ closed = false; blinks++; }
-    seen += Math.min(now - last, 500);
-    $("status").textContent = "Counting";
+    $("status").textContent = Math.ceil((end - now) / 1000) + " seconds left";
   } else {
     closed = false;
     $("status").textContent = "No face found. Look at the camera.";
   }
-  last = now;
-  show();
+  $("count").textContent = blinks;
   requestAnimationFrame(loop);
 }
 
 $("start").onclick = async () => {
+  if (!["name","emp","code"].every(id => $(id).value.trim())){
+    $("status").textContent = "Enter name, employee ID and event code.";
+    return;
+  }
   $("start").disabled = true;
+  if (detector) return begin();
   try {
     $("status").textContent = "Loading, please wait…";
     const video = $("cam");
@@ -70,15 +140,13 @@ $("start").onclick = async () => {
       outputFaceBlendshapes:true,
       numFaces:1
     });
-    $("start").hidden = true;
-    last = performance.now();
-    loop();
+    begin();
   } catch (e) {
     $("status").textContent = "Could not start: " + e.message + ". Allow camera access, check internet, then reload.";
+    $("start").disabled = false;
   }
 };
-
-$("reset").onclick = () => { blinks = 0; seen = 0; show(); };
 </script>
 </body>
 </html>
+
